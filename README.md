@@ -2,6 +2,8 @@
 
 Mencocokkan penjualan QRIS dengan uang yang benar-benar masuk ke bank, lalu menunjukkan nota mana yang uangnya kurang dan kenapa. Proyek demo: tokonya fiktif, datanya simulasi.
 
+Demo: https://selisih-omega.vercel.app (tanpa daftar)
+
 ## Masalahnya
 
 Uang QRIS melewati tiga catatan yang tidak pernah persis sama: nota kasir, laporan pencairan dari penyedia, dan mutasi bank. Penyedia memotong MDR, menggabungkan puluhan transaksi menjadi satu transfer, dan menahan pencairan akhir pekan. Kalau satu pembayaran hilang atau potongannya salah, selisihnya tenggelam di dalam jumlah gabungan.
