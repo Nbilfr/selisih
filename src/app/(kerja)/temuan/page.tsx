@@ -1,9 +1,10 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { FILE_KINDS } from '../../../domain/layout.ts';
 import { dayShort, rp } from '../../../domain/format.ts';
-import { wibDate, wibTime } from '../../../domain/time.ts';
+import { atTime, wibDate } from '../../../domain/time.ts';
 import { KINDS, listFindings, type Finding, type FindingKind } from '../../../server/findings.ts';
-import { listSuggestions, type Suggestion } from '../../../server/queries.ts';
+import { coverage, listSuggestions, type Suggestion } from '../../../server/queries.ts';
 import { read } from '../../../server/session.ts';
 import { ActionForm } from '../../ActionForm.tsx';
 import { pairCreditAction, pairSaleAction, reviewAction } from '../../actions.ts';
@@ -11,8 +12,10 @@ import { pairCreditAction, pairSaleAction, reviewAction } from '../../actions.ts
 export const metadata: Metadata = { title: 'Temuan' };
 
 export default async function Findings() {
-  const { findings, suggestions } = await read(async (tx) => ({ findings: await listFindings(tx), suggestions: await listSuggestions(tx) }));
-  const groups = (Object.keys(KINDS) as FindingKind[]).map((kind) => ({ kind, list: findings.filter((f) => f.kind === kind) })).filter((g) => g.list.length);
+  const { findings, suggestions, files } = await read(async (tx) => ({ findings: await listFindings(tx), suggestions: await listSuggestions(tx), files: await coverage(tx) }));
+  const groups = (Object.keys(KINDS) as FindingKind[]).filter((kind) => kind !== 'tak-dikenal').map((kind) => ({ kind, list: findings.filter((f) => f.kind === kind) })).filter((g) => g.list.length);
+  const others = findings.filter((f) => f.kind === 'tak-dikenal');
+  const absent = FILE_KINDS.filter((kind) => !files.some((f) => f.kind === kind && f.rows > 0));
   return (
     <main className="page">
       <div className="page-head"><h1>Temuan</h1><a className="solid" href="/klaim.csv" download>Unduh daftar klaim</a></div>
@@ -28,13 +31,20 @@ export default async function Findings() {
           {list.map((f) => <Item key={f.key} f={f} />)}
         </section>
       ))}
-      {!groups.length && !suggestions.length && <p>Tidak ada selisih. Semua penjualan sudah cocok dengan uang yang masuk.</p>}
+      {others.length > 0 && (
+        <details className="others">
+          <summary>{others.length} uang masuk lain yang bukan dari QRIS</summary>
+          <ul>{others.map((f) => <li key={f.key}><Link href={`/harian?hari=${f.date}`}>{dayShort(f.date)}</Link><span>{f.title}</span><b className="money">{rp(Math.abs(f.amount))}</b></li>)}</ul>
+        </details>
+      )}
+      {absent.length > 0 ? <p>Berkas {absent.join(' dan ')} belum ada, jadi belum semuanya bisa diperiksa. <Link href="/impor">Impor berkas</Link></p>
+        : !groups.length && !suggestions.length && <p>Tidak ada selisih pada tanggal yang tercakup ketiga berkas.</p>}
     </main>
   );
 }
 
 function Decision({ s }: { s: Suggestion }) {
-  const when = `${dayShort(wibDate(s.at))}, ${wibTime(s.at)}`;
+  const when = `${dayShort(wibDate(s.at))}${atTime(s.at)}`;
   if (s.kind === 'pencairan') {
     const gap = s.net - s.amount;
     return (
@@ -48,7 +58,7 @@ function Decision({ s }: { s: Suggestion }) {
     <article>
       <p>Nota <b>{s.invoice}</b> {rp(s.amount)}, {when}. {s.ref ? 'Referensinya tidak ditemukan.' : 'Kasir tidak menulis referensi.'} Yang mana pembayarannya?</p>
       <div className="choices">
-        {s.choices.map((c) => <ActionForm key={c.lineId} action={pairSaleAction} fields={{ sale: s.saleId, line: c.lineId }}><button>Pukul {wibTime(c.at)}, referensi {c.ref.slice(-4)}</button></ActionForm>)}
+        {s.choices.map((c) => <ActionForm key={c.lineId} action={pairSaleAction} fields={{ sale: s.saleId, line: c.lineId }}><button>{dayShort(wibDate(c.at))}{atTime(c.at)}, referensi …{c.ref.slice(-6)}</button></ActionForm>)}
       </div>
     </article>
   );

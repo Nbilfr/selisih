@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { CsvError, parseFile, type CreditRow, type FileKind, type LineRow, type SaleRow } from '../domain/csv.ts';
+import { CsvError } from '../domain/csv.ts';
+import { readFile, signature, type CreditRow, type FileKind, type Layout, type LineRow, type Remembered, type SaleRow } from '../domain/layout.ts';
 import type { Tx } from './db.ts';
 import { UserError } from './errors.ts';
 import { postSales } from './ledger.ts';
@@ -7,12 +8,14 @@ import { postSales } from './ledger.ts';
 export interface ImportResult { kind: FileKind; total: number; added: number }
 
 /** Mengimpor berkas yang sama dua kali aman: baris yang sudah ada dilewati, yang bertentangan ditolak. */
-export async function importFile(tx: Tx, filename: string, text: string): Promise<ImportResult> {
-  let parsed;
-  try { parsed = parseFile(text); } catch (error) {
+export async function importFile(tx: Tx, filename: string, text: string, layout?: Layout): Promise<ImportResult> {
+  let file;
+  try { file = readFile(text, layout); } catch (error) {
     throw error instanceof CsvError ? new UserError(error.message, error.rows) : error;
   }
+  const { parsed } = file;
   const { kind } = parsed;
+  await remember(tx, file.header, file.layout);
   const existing = kind === 'penjualan' ? await knownSales(tx, parsed.rows)
     : kind === 'pencairan' ? await knownLines(tx, parsed.rows) : await knownCredits(tx, withFingerprint(parsed.rows));
   const total = parsed.rows.length;
@@ -29,6 +32,18 @@ export async function importFile(tx: Tx, filename: string, text: string): Promis
   }
   return { kind, total, added };
 }
+
+const MAX_LAYOUTS = 30;
+
+async function remember(tx: Tx, header: string[], { kind, columns, keep }: Layout) {
+  await tx.query(`
+    insert into layout (signature, layout) select $1, $2::jsonb
+    where (select count(*) from layout) < ${MAX_LAYOUTS} or exists (select from layout where signature = $1)
+    on conflict (workspace_id, signature) do update set layout = excluded.layout, used_at = now()`,
+    [signature(header), JSON.stringify({ kind, columns, ...(keep?.length && { keep }) })]);
+}
+
+export const listLayouts = (tx: Tx) => tx.query<Remembered>('select signature, layout from layout order by used_at desc');
 
 function rejectRepeats(keys: string[], label: string) {
   const seen = new Set<string>();

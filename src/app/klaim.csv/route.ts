@@ -1,5 +1,5 @@
 import { toCsv } from '../../domain/csv.ts';
-import { wibDate, wibTime } from '../../domain/time.ts';
+import { isWholeDay, wibDate, wibTime } from '../../domain/time.ts';
 import { KINDS, listFindings, overcharged } from '../../server/findings.ts';
 import { read } from '../../server/session.ts';
 
@@ -10,7 +10,7 @@ export async function GET() {
     const feeDays = new Set(open.filter((f) => f.kind === 'potongan').map((f) => f.date));
     const fees = (await overcharged(tx, space.category)).filter((l) => feeDays.has(wibDate(+l.paidAt)));
     return [
-      ...fees.map((l) => [KINDS.potongan.label, wibDate(+l.paidAt), wibTime(+l.paidAt), l.ref, l.gross, l.fee, l.fee - l.extra, l.extra]),
+      ...fees.map((l) => [KINDS.potongan.label, wibDate(+l.paidAt), isWholeDay(+l.paidAt) ? '' : wibTime(+l.paidAt), l.ref, l.gross, l.fee, l.fee - l.extra, l.extra]),
       ...open.filter((f) => f.kind !== 'potongan').map((f) => [KINDS[f.kind].label, f.date, '', f.title, '', '', '', f.amount]),
     ];
   });

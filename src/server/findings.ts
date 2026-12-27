@@ -1,5 +1,5 @@
 import { overcharge, type Category } from '../domain/mdr.ts';
-import { DAY, wibDate, wibTime } from '../domain/time.ts';
+import { atTime, wibDate } from '../domain/time.ts';
 import type { Tx } from './db.ts';
 import { UserError } from './errors.ts';
 
@@ -13,6 +13,8 @@ export const KINDS = {
   'tanpa-nota': { label: 'Dibayar tanpa nota', claim: false },
   'tak-dikenal': { label: 'Uang masuk bukan dari QRIS', claim: false },
 } as const;
+/** Rekening biasa penuh dengan transfer lain. Itu bukan pekerjaan rumah, jadi tidak dihitung. */
+export const isTodo = (f: Finding) => !f.status && f.kind !== 'tak-dikenal';
 export type FindingKind = keyof typeof KINDS;
 export type ReviewStatus = 'ditagih' | 'selesai';
 
@@ -36,25 +38,31 @@ export async function listFindings(tx: Tx): Promise<Finding[]> {
   const [space] = await tx.query<{ category: Category; as_of: Date | null }>(
     'select category, (select max(booked_at) from credit) as as_of from workspace');
   if (!space) return [];
-  const asOf = space.as_of ?? new Date(0);
   const raw = await tx.query<Raw>(`
-    with pending_sale as (select sale_id, line_ids from suggestion where sale_id is not null),
+    -- Yang di luar rentang tanggal berkas pasangannya belum bisa disebut hilang.
+    with day as (select date_trunc('day', min(l.paid_at) at time zone 'Asia/Jakarta') at time zone 'Asia/Jakarta' as line_from, max(l.paid_at) as line_to from line l),
+         till as (select date_trunc('day', min(s.paid_at) at time zone 'Asia/Jakarta') at time zone 'Asia/Jakarta' as sale_from,
+           date_trunc('day', max(s.paid_at) at time zone 'Asia/Jakarta') at time zone 'Asia/Jakarta' + interval '1 day' as sale_to from sale s),
+         bank as (select min(booked_at) as bank_from from credit),
+         pending_sale as (select sale_id, line_ids from suggestion where sale_id is not null),
          pending_line as (select unnest(line_ids) as id from pending_sale),
          pending_batch as (select unnest(batch_ids) as id from suggestion where credit_id is not null)
     select 'belum-cair' as kind, s.invoice as id, s.paid_at as at, s.amount, s.invoice as label, 0::bigint as other
       from sale s where not exists (select from line l where l.sale_id = s.id)
-        and s.id not in (select sale_id from pending_sale) and s.paid_at < $1::timestamptz - interval '1 day'
+        and s.id not in (select sale_id from pending_sale)
+        and s.paid_at >= (select line_from from day) and s.paid_at < least((select line_to from day), coalesce($1::timestamptz, 'infinity') - interval '1 day')
     union all
     select case when t.id is null then 'tanpa-nota' else 'dobel' end, l.line_no, l.paid_at, l.gross, l.ref, 0
       from line l left join lateral (select id from line t where t.ref = l.ref and t.sale_id is not null limit 1) t on true
       where l.sale_id is null and l.id not in (select id from pending_line)
+        and (t.id is not null or l.paid_at >= (select sale_from from till) and l.paid_at < (select sale_to from till))
     union all
     select 'nominal-beda', s.invoice, s.paid_at, s.amount, s.invoice, l.gross
       from line l join sale s on s.id = l.sale_id where l.gross <> s.amount
     union all
     select 'tak-dikenal', c.fingerprint, c.booked_at, c.amount, c.description, 0
       from credit c where not exists (select from batch b where b.credit_id = c.id)
-        and not exists (select from suggestion g where g.credit_id = c.id)
+        and not exists (select from suggestion g where g.credit_id = c.id) and exists (select from line)
     union all
     select 'kurang-cair', c.fingerprint, c.booked_at, c.amount, c.description, sum(l.net)::bigint
       from credit c join batch b on b.credit_id = c.id join line l on l.batch_id = b.id
@@ -63,7 +71,7 @@ export async function listFindings(tx: Tx): Promise<Finding[]> {
     select 'tertahan', b.code, max(l.paid_at), sum(l.net)::bigint, b.code, count(*)
       from batch b join line l on l.batch_id = b.id
       where b.credit_id is null and b.id not in (select id from pending_batch)
-      group by b.id having max(l.paid_at) < $1::timestamptz - interval '3 days'`, [asOf]);
+      group by b.id having max(l.paid_at) between (select bank_from from bank) and $1::timestamptz - interval '3 days'`, [space.as_of]);
 
   const reviews = new Map((await tx.query<{ finding: string; status: ReviewStatus; note: string }>('select finding, status, note from review'))
     .map((r) => [r.finding, r]));
@@ -80,18 +88,18 @@ export async function listFindings(tx: Tx): Promise<Finding[]> {
       detail: `Tarif yang berlaku menghasilkan ${rp(lines.reduce((n, l) => n + l.fee - l.extra, 0))}, tetapi penyedia memotong ${rp(lines.reduce((n, l) => n + l.fee, 0))}.`,
     });
   });
-  return [...fees, ...raw.map((r) => finish({ key: `${r.kind}:${r.id}`, kind: r.kind, date: wibDate(+r.at), ...describe(r, asOf) }))]
+  return [...fees, ...raw.map((r) => finish({ key: `${r.kind}:${r.id}`, kind: r.kind, date: wibDate(+r.at), ...describe(r) }))]
     .sort((a, b) => b.date.localeCompare(a.date) || b.amount - a.amount);
 }
 
-function describe(r: Raw, asOf: Date): Pick<Finding, 'amount' | 'title' | 'detail'> {
-  const time = wibTime(+r.at);
+function describe(r: Raw): Pick<Finding, 'amount' | 'title' | 'detail'> {
+  const time = atTime(+r.at);
   switch (r.kind) {
-    case 'belum-cair': return { amount: r.amount, title: `Nota ${r.label}`, detail: `Dibayar pukul ${time}. Sudah ${Math.floor((+asOf - +r.at) / DAY)} hari tidak ada di laporan pencairan.` };
+    case 'belum-cair': return { amount: r.amount, title: `Nota ${r.label}`, detail: `Dibayar${time}, tetapi tidak ada di laporan pencairan.` };
     case 'dobel': return { amount: -r.amount, title: `Referensi ${r.label}`, detail: `Baris ${r.id} mengulang transaksi yang sudah tercatat. Penyedia bisa menarik kembali dananya.` };
-    case 'tanpa-nota': return { amount: -r.amount, title: `Referensi ${r.label}`, detail: `Pelanggan membayar ${rp(r.amount)} pukul ${time}, tetapi tidak ada nota di kasir.` };
+    case 'tanpa-nota': return { amount: -r.amount, title: `Referensi ${r.label}`, detail: `Pelanggan membayar ${rp(r.amount)}${time}, tetapi tidak ada nota di kasir.` };
     case 'nominal-beda': return { amount: r.amount - r.other, title: `Nota ${r.label}`, detail: `Kasir mencatat ${rp(r.amount)}, pelanggan membayar ${rp(r.other)}.` };
-    case 'tak-dikenal': return { amount: -r.amount, title: r.label, detail: `Masuk pukul ${time}. Tidak ada batch pencairan yang cocok.` };
+    case 'tak-dikenal': return { amount: -r.amount, title: r.label, detail: `${time ? `Masuk${time}. ` : ''}Tidak ada batch pencairan yang cocok.` };
     case 'kurang-cair': return { amount: r.other - r.amount, title: r.label, detail: `Laporan menjanjikan ${rp(r.other)}, yang masuk ${rp(r.amount)}.` };
     case 'tertahan': return { amount: r.amount, title: `Batch ${r.label}`, detail: `${r.other} transaksi sudah dilaporkan cair, tetapi uangnya tidak ada di mutasi.` };
     case 'potongan': throw new Error('Temuan potongan dihitung terpisah.');

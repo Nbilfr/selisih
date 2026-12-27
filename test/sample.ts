@@ -1,8 +1,8 @@
-import { toCsv, COLUMNS } from './csv.ts';
-import { expectedFee } from './mdr.ts';
-import { addDays, DAY, fromWib, HOUR, wibDate, wibTime } from './time.ts';
+import { toCsv } from '../src/domain/csv.ts';
+import { TEMPLATES } from '../src/domain/layout.ts';
+import { expectedFee } from '../src/domain/mdr.ts';
+import { addDays, DAY, fromWib, HOUR, wibDate, wibTime } from '../src/domain/time.ts';
 
-export const SAMPLE_STORE = 'Toko Sepeda Roda Kota';
 export const SAMPLE_DAYS = 28;
 
 export interface SampleFiles { penjualan: string; pencairan: string; mutasi: string }
@@ -96,13 +96,13 @@ export function sampleFiles(lastDate: string, seed = 20261208): { history: Sampl
     line.no = `${line.date.replaceAll('-', '')}${String(n).padStart(4, '0')}`;
   }
   const pick = (keep: (date: string) => boolean): SampleFiles => ({
-    penjualan: toCsv(COLUMNS.penjualan, sales.filter((s) => keep(s.date)).map((s) => s.row)),
-    pencairan: toCsv(COLUMNS.pencairan, lines.filter((l) => keep(l.date)).map((l) => [l.no, l.ref, stamp(l.paidAt), l.gross, l.fee, l.gross - l.fee, l.batch])),
-    mutasi: toCsv(COLUMNS.mutasi, credits.filter((c) => keep(c.date)).sort((a, b) => a.at - b.at).map((c) => [stamp(c.at), c.description, c.amount])),
+    penjualan: toCsv(TEMPLATES.penjualan, sales.filter((s) => keep(s.date)).map((s) => s.row)),
+    pencairan: toCsv(TEMPLATES.pencairan, lines.filter((l) => keep(l.date)).map((l) => [l.no, l.ref, stamp(l.paidAt), l.gross, l.fee, l.gross - l.fee, l.batch])),
+    mutasi: toCsv(TEMPLATES.mutasi, credits.filter((c) => keep(c.date)).sort((a, b) => a.at - b.at).map((c) => [stamp(c.at), c.description, c.amount])),
   });
   return { history: pick((d) => d < lastDate), latest: pick((d) => d >= lastDate) };
 }
 
 const stamp = (ms: number) => `${wibDate(ms)} ${wibTime(ms).replace('.', ':')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
-/** Hari penuh terakhir menurut WIB. */
-export const sampleLastDate = (now: number) => wibDate(now - DAY);
+
+

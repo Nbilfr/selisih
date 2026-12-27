@@ -1,4 +1,4 @@
-import type { FileKind } from '../domain/csv.ts';
+import type { FileKind } from '../domain/layout.ts';
 import type { SaleMethod } from '../domain/match.ts';
 import type { Category } from '../domain/mdr.ts';
 import type { Tx } from './db.ts';
@@ -7,9 +7,9 @@ import type { Account } from './ledger.ts';
 const wibDay = (column: string) => `to_char(${column} at time zone 'Asia/Jakarta', 'YYYY-MM-DD')`;
 const ms = (column: string) => `(extract(epoch from ${column}) * 1000)::bigint`;
 
-export interface Space { store: string; category: Category; sampleDate: string }
+export interface Space { store: string; category: Category }
 export async function getSpace(tx: Tx): Promise<Space | null> {
-  const [row] = await tx.query<Space>(`select store, category, to_char(sample_date, 'YYYY-MM-DD') as "sampleDate" from workspace`);
+  const [row] = await tx.query<Space>('select store, category from workspace');
   return row ?? null;
 }
 
@@ -86,6 +86,13 @@ export const listJournals = (tx: Tx, page: number) => tx.query<JournalRow & { to
   select j.id, ${ms('j.happened_at')} as at, j.memo, count(*) over () as total,
     jsonb_agg(jsonb_build_object('account', e.account, 'amount', e.amount) order by e.amount desc) as entries
   from journal j join entry e on e.journal_id = j.id group by j.id order by j.happened_at desc, j.id desc limit ${PAGE} offset $1`, [(page - 1) * PAGE]);
+
+export interface Coverage { kind: FileKind; rows: number; first: number | null; last: number | null }
+/** Berapa banyak dan rentang tanggal apa yang sudah ada dari tiap jenis berkas. */
+export const coverage = (tx: Tx) => tx.query<Coverage>(`
+  select 'penjualan' as kind, count(*) as rows, ${ms('min(paid_at)')} as first, ${ms('max(paid_at)')} as last from sale
+  union all select 'pencairan', count(*), ${ms('min(paid_at)')}, ${ms('max(paid_at)')} from line
+  union all select 'mutasi', count(*), ${ms('min(booked_at)')}, ${ms('max(booked_at)')} from credit`);
 
 export interface ImportRow { id: number; kind: FileKind; filename: string; total: number; added: number; at: number }
 export const listImports = (tx: Tx) => tx.query<ImportRow>(

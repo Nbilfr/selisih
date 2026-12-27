@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
 
 export const metadata: Metadata = {
   title: { default: 'Selisih: rekonsiliasi QRIS', template: '%s | Selisih' },
-  description: 'Mencocokkan penjualan QRIS, laporan pencairan, dan mutasi bank, lalu menunjukkan uang yang kurang beserta alasannya. Proyek demo dengan data simulasi.',
+  description: 'Mencocokkan penjualan QRIS, laporan pencairan, dan mutasi bank, lalu menunjukkan uang yang kurang beserta alasannya.',
 };
 export const viewport: Viewport = { themeColor: '#ffe45c', colorScheme: 'light' };
 

@@ -9,3 +9,6 @@ export const rpShort = (n: number) =>
   Math.abs(n) >= 1e6 ? `Rp${short.format(n / 1e6)} jt` : Math.abs(n) >= 1000 ? `Rp${whole.format(n / 1000)} rb` : `Rp${whole.format(n)}`;
 export const dayLong = (date: string) => long.format(new Date(`${date}T00:00:00Z`));
 export const dayShort = (date: string) => brief.format(new Date(`${date}T00:00:00Z`));
+const dated = new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+export const dayFull = (date: string) => dated.format(new Date(`${date}T00:00:00Z`));
+export const count = (n: number) => whole.format(n);

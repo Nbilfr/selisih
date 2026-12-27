@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { sampleFiles } from '../src/domain/sample.ts';
-import { DAY, fromWib } from '../src/domain/time.ts';
 import { openEmbedded, openServer, type Db, type Tx } from '../src/server/db.ts';
 import { listFindings, reviewFinding } from '../src/server/findings.ts';
-import { importFile } from '../src/server/imports.ts';
+import { importFile, listLayouts } from '../src/server/imports.ts';
 import { pairCredit, pairSale, runMatching, unpairCredit, unpairSale } from '../src/server/matching.ts';
 import { balances, dayTotals, getDay, listJournals, listSuggestions, transitProof } from '../src/server/queries.ts';
-import { createWorkspace } from '../src/server/workspace.ts';
+import { createWorkspace, deleteWorkspace } from '../src/server/workspace.ts';
+import { sampleFiles } from './sample.ts';
 
-const now = fromWib('2026-12-27', 9);
+const { history, latest } = sampleFiles('2026-12-26');
 let db: Db, ws: string;
 before(async () => {
   db = process.env.TEST_DATABASE_URL ? await openServer(process.env.TEST_DATABASE_URL) : await openEmbedded();
-  ws = await createWorkspace(db, now);
+  ws = await createWorkspace(db, 'Toko uji', 'reguler');
+  await inside(async (tx) => {
+    for (const [name, text] of Object.entries(history)) await importFile(tx, `${name}.csv`, text);
+    await runMatching(tx);
+  });
 });
 after(() => db.close());
 
@@ -32,7 +35,7 @@ async function assertSound() {
   });
 }
 
-test('contoh menemukan setiap kejanggalan yang ditanam', async () => {
+test('setiap kejanggalan yang ditanam', async () => {
   await assertSound();
   const kinds = Object.groupBy(await inside(listFindings), (f) => f.kind);
   const count = Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v.length]));
@@ -79,7 +82,6 @@ test('keputusan orang dibukukan, bisa dibatalkan, dan tidak dipasang ulang otoma
 });
 
 test('impor hari terakhir menambah data, mengulangnya tidak mengubah apa pun', async () => {
-  const { latest } = sampleFiles('2026-12-26');
   const load = () => inside(async (tx) => {
     const added = [];
     for (const [name, text] of Object.entries(latest)) added.push((await importFile(tx, `${name}.csv`, text)).added);
@@ -102,7 +104,7 @@ test('baris yang bertentangan membatalkan seluruh impor', async () => {
 });
 
 test('satu ruang kerja tidak bisa melihat atau menyentuh yang lain', async () => {
-  const other = await createWorkspace(db, now);
+  const other = await createWorkspace(db, 'Toko lain', 'mikro');
   const [mine] = await inside((tx) => tx.query<{ id: number }>('select s.id from sale s join line l on l.sale_id = s.id limit 1'));
   await db.workspace(other, async (tx) => {
     assert.deepEqual(await tx.query('select from sale where id = $1', [mine!.id]), []);
@@ -131,8 +133,47 @@ test('status temuan tersimpan, dan temuan yang tidak ada ditolak', async () => {
   await assert.rejects(inside((tx) => reviewFinding(tx, 'potongan:1999-01-01', 'selesai', '')), /tidak ada/);
 });
 
-test('ruang kerja lama dibersihkan', async () => {
-  await db.admin((tx) => tx.query("update workspace set created_at = now() - interval '4 days' where id = $1", [ws]));
-  await createWorkspace(db, now + DAY);
-  assert.deepEqual(await db.admin((tx) => tx.query('select from sale where workspace_id = $1', [ws])), []);
+/** Satu ruang kerja baru dengan berkas yang disebut saja. */
+async function fresh(files: string[]) {
+  const id = await createWorkspace(db, 'Toko baru', 'reguler');
+  await db.workspace(id, async (tx) => {
+    for (const text of files) await importFile(tx, 'x.csv', text);
+    await runMatching(tx);
+  });
+  return <T,>(work: (tx: Tx) => Promise<T>) => db.workspace(id, work);
+}
+
+test('berkas pasangan yang belum ada tidak membuat semuanya dianggap hilang', async () => {
+  assert.deepEqual(await (await fresh([history.penjualan]))(listFindings), []);
+  assert.deepEqual(await (await fresh([history.penjualan, history.mutasi]))(listFindings), []);
+  const early = 'no_nota,waktu,nominal,ref_qris\nA,2026-12-01 10:00,50000,1\nB,2026-12-08 10:00,50000,2\nC,2026-12-09 10:00,50000,3\nD,2026-12-20 10:00,50000,4\n';
+  const report = 'id_baris,ref_qris,waktu_transaksi,bruto,mdr,neto,kode_batch\n1,9,2026-12-08 09:00,70000,0,70000,X\n2,3,2026-12-09 10:00,50000,0,50000,X\n';
+  const found = await (await fresh([early, report]))(listFindings);
+  assert.deepEqual(found.map((f) => f.key), ['belum-cair:B', 'tanpa-nota:1'], 'A dan D di luar tanggal laporan');
+});
+
+test('mutasi bank biasa: susunannya diingat, dan impor ulang tidak menggandakan', async () => {
+  const bank = (rows: string) => `Rekening,123\nTanggal,Keterangan,Jumlah,Saldo\n${rows}Saldo Akhir,,,1\n`;
+  const first = '08/12/2026,QRIS,"50,000.00 CR",1\n08/12/2026,QRIS,"50,000.00 CR",1\n08/12/2026,ADM,"5,000.00 DB",1\n';
+  const run = await fresh([]);
+  const load = (rows: string) => run((tx) => importFile(tx, 'bank.csv', bank(rows)));
+  assert.deepEqual(await load(first), { kind: 'mutasi', total: 2, added: 2 });
+  assert.deepEqual(await load(first), { kind: 'mutasi', total: 2, added: 0 });
+  assert.deepEqual(await load(`${first}09/12/2026,QRIS,"70,000.00 CR",1\n`), { kind: 'mutasi', total: 3, added: 1 });
+  const layouts = await run(listLayouts);
+  assert.equal(layouts.length, 1);
+  assert.equal(layouts[0]!.signature, 'tanggal|keterangan|jumlah|saldo');
+  assert.deepEqual(await inside(async (tx) => (await listLayouts(tx)).filter((l) => l.signature === layouts[0]!.signature)), []);
+});
+
+test('ruang kerja yang lama tidak dipakai dibersihkan, dan bisa dihapus sendiri', async () => {
+  const count = async (id: string) => (await db.admin((tx) => tx.query('select from sale where workspace_id = $1', [id]))).length;
+  const other = await createWorkspace(db, 'Lain', 'reguler');
+  await db.workspace(other, (tx) => importFile(tx, 'x.csv', history.penjualan));
+  await deleteWorkspace(db, other);
+  assert.equal(await count(other), 0);
+  assert.ok(await count(ws) > 0);
+  await db.admin((tx) => tx.query("update workspace set used_at = now() - interval '31 days' where id = $1", [ws]));
+  await createWorkspace(db, 'Baru', 'reguler');
+  assert.equal(await count(ws), 0);
 });

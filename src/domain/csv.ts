@@ -1,37 +1,21 @@
-import { fromWib } from './time.ts';
+/** Membaca dan menulis teks CSV serta nilai di dalam selnya. Arti tiap kolom diatur di layout.ts. */
+import { endOfDay, fromWib, wibDate } from './time.ts';
 
-export type FileKind = 'penjualan' | 'pencairan' | 'mutasi';
-export interface SaleRow { invoice: string; paidAt: number; amount: number; ref: string | null }
-export interface LineRow { lineNo: string; ref: string; paidAt: number; gross: number; fee: number; net: number; batch: string }
-export interface CreditRow { bookedAt: number; description: string; amount: number }
 export interface RowError { line: number; message: string }
-export type Parsed =
-  | { kind: 'penjualan'; rows: SaleRow[] }
-  | { kind: 'pencairan'; rows: LineRow[] }
-  | { kind: 'mutasi'; rows: CreditRow[] };
-
-export const COLUMNS: Record<FileKind, string[]> = {
-  penjualan: ['no_nota', 'waktu', 'nominal', 'ref_qris'],
-  pencairan: ['id_baris', 'ref_qris', 'waktu_transaksi', 'bruto', 'mdr', 'neto', 'kode_batch'],
-  mutasi: ['tanggal', 'keterangan', 'kredit'],
-};
-export const MAX_ROWS = 5000;
-
 export class CsvError extends Error {
   rows: RowError[];
   constructor(message: string, rows: RowError[] = []) { super(message); this.rows = rows; }
 }
 
-/** CSV sesuai RFC 4180, dengan pemisah koma, titik koma (Excel Indonesia), atau tab. */
-export function parseCells(text: string): { line: number; cells: string[] }[] {
-  const input = text.replace(/^\uFEFF/, '');
-  const head = input.slice(0, input.search(/\r?\n|$/));
-  const separator = [';', '\t', ','].reduce((best, s) => (head.split(s).length > head.split(best).length ? s : best), ',');
-  const rows: { line: number; cells: string[] }[] = [];
+export interface Cells { line: number; cells: string[] }
+
+function split(input: string, separator: string): Cells[] {
+  const rows: Cells[] = [];
   let cells: string[] = [], cell = '', quoted = false, line = 1, start = 1;
   const endRow = () => {
     cells.push(cell); cell = '';
-    if (cells.some((c) => c.trim())) rows.push({ line: start, cells: cells.map((c) => c.trim()) });
+    // Excel dan beberapa bank menulis '0123 atau '01/12 supaya angkanya tidak diubah.
+    if (cells.some((c) => c.trim())) rows.push({ line: start, cells: cells.map((c) => c.trim().replace(/^'(?=[\d=+\-@])/, '')) });
     cells = [];
   };
   for (let i = 0; i < input.length; i++) {
@@ -50,92 +34,99 @@ export function parseCells(text: string): { line: number; cells: string[] }[] {
   return rows;
 }
 
-/** 'Rp1.250.000,00', '1.250.000', '1250000', '1250000.00'. Rupiah selalu bulat di sini. */
-export function parseRupiah(text: string): number | null {
-  const t = text.replace(/^rp\.?\s*/i, '').replace(/\s/g, '');
-  const whole = /^(\d{1,3}(?:\.\d{3})+|\d+)(?:,00?)?$/.exec(t)?.[1] ?? /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.00?)?$/.exec(t)?.[1];
-  if (!whole) return null;
-  const n = Number(whole.replace(/[.,]/g, ''));
-  return Number.isSafeInteger(n) && n <= 1e12 ? n : null;
+/**
+ * CSV sesuai RFC 4180. Pemisahnya dipilih dari yang membuat jumlah kolom paling seragam, karena baris
+ * pertama rekening koran sering hanya berisi nama pemilik rekening.
+ */
+export function parseCells(text: string): Cells[] {
+  const input = text.replace(/^\uFEFF/, '');
+  let best: { rows: Cells[]; score: number; width: number } | null = null;
+  let failure: unknown;
+  for (const separator of [',', ';', '\t', '|']) {
+    let rows: Cells[];
+    try { rows = split(input, separator); } catch (error) { failure ??= error; continue; }
+    const widths = new Map<number, number>();
+    for (const { cells } of rows) if (cells.length > 1) widths.set(cells.length, (widths.get(cells.length) ?? 0) + 1);
+    const [width, score] = [...widths].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0] ?? [1, 0];
+    if (!best || score > best.score || (score === best.score && width > best.width)) best = { rows, score, width };
+  }
+  if (!best || (failure && !best.score)) throw failure;
+  return best.rows;
 }
 
-/** 'YYYY-MM-DD HH:MM[:SS]' atau 'DD/MM/YYYY HH:MM[:SS]', dibaca sebagai WIB. */
-export function parseWaktu(text: string): number | null {
-  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2})[:.](\d{2})(?:[:.](\d{2}))?)?$/.exec(text);
-  const local = /^(\d{2})\/(\d{2})\/(\d{4})(?: (\d{2})[:.](\d{2})(?:[:.](\d{2}))?)?$/.exec(text);
-  const [y, m, d, ...time] = iso ? iso.slice(1) : local ? [local[3], local[2], local[1], ...local.slice(4)] : [];
-  if (!y) return null;
-  const date = `${y}-${m}-${d}`;
+export interface Money { value: number; /** Arah menurut tanda minus, kurung, atau penanda di dalam sel. */ side: 'masuk' | 'keluar' | null }
+
+const IN = /^(cr|c|k|kr|kredit|credit)$/i;
+const OUT = /^(db|d|dr|debit|debet)$/i;
+export const sideOf = (text: string): Money['side'] => (IN.test(text.trim()) ? 'masuk' : OUT.test(text.trim()) ? 'keluar' : null);
+
+/** 'Rp1.250.000,00', '1,250,000.00 CR', '(1.250)', '-878.5'. Sen dibulatkan ke rupiah terdekat. */
+export function parseMoney(text: string): Money | null {
+  let t = text.trim();
+  let side: Money['side'] = null;
+  const tagged = /^(.*\d\)?)\s*([a-z]+)\.?$/i.exec(t);
+  if (tagged) {
+    side = sideOf(tagged[2]!);
+    if (!side) return null;
+    t = tagged[1]!;
+  }
+  const signed = /^(?:\((.+)\)|[-−]\s*(.+)|(.+?)\s*[-−])$/.exec(t);
+  if (signed) { side = 'keluar'; t = (signed[1] ?? signed[2] ?? signed[3])!; }
+  t = t.replace(/^(rp|idr)\.?\s*/i, '');
+  if (!signed && /^[-−]/.test(t)) { side = 'keluar'; t = t.slice(1); }
+  t = t.replace(/^\+/, '').replace(/\s/g, '');
+  const m = /^(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?$/.exec(t) ?? /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/.exec(t);
+  if (!m) return null;
+  const value = Number(m[1]!.replace(/[.,]/g, '')) + (m[2] && Number(m[2].padEnd(2, '0')) >= 50 ? 1 : 0);
+  return Number.isSafeInteger(value) && value <= 1e12 ? { value, side } : null;
+}
+
+const MONTHS: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, mei: 5, may: 5, jun: 6, jul: 7, agu: 8, ags: 8, agt: 8, aug: 8, sep: 9, okt: 10, oct: 10, nov: 11, nop: 11, des: 12, dec: 12,
+};
+const CLOCK = String.raw`(\d{1,2})[:.](\d{2})(?:[:.](\d{2})(?:[.,]\d+)?)?`;
+const YEARLESS = /^(\d{1,2})[/-](\d{1,2})$/;
+export const isYearless = (text: string) => YEARLESS.test(text.trim());
+
+/**
+ * Tanggal dengan urutan Indonesia (hari dulu) atau ISO, dibaca sebagai WIB kecuali ada zona waktunya.
+ * Tanpa jam, hasilnya akhir hari itu (lihat `endOfDay`), sebab uang bisa masuk kapan saja sepanjang hari.
+ */
+export function parseTime(text: string, clock = '', year?: number): number | null {
+  const t = text.trim();
+  if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/.test(t)) {
+    const zoned = Date.parse(t.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+    return Number.isNaN(zoned) ? null : Math.floor(zoned / 1000) * 1000;
+  }
+  const m = new RegExp(String.raw`^(.+?)(?:(?:T|,?\s+)${CLOCK}(?:\s*WIB)?)?$`, 'i').exec(t);
+  if (!m) return null;
+  const day = m[1]!;
+  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(day);
+  const local = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})$/.exec(day);
+  const named = /^(\d{1,2})[\s-]([a-z]{3,9})\.?[\s-](\d{4}|\d{2})$/i.exec(day);
+  const short = year ? YEARLESS.exec(day) : null;
+  const [y, mo, d] = iso ? [+iso[1]!, +iso[2]!, +iso[3]!]
+    : local ? [+local[3]!, +local[2]!, +local[1]!]
+      : named ? [+named[3]!, MONTHS[named[2]!.slice(0, 3).toLowerCase()] ?? 0, +named[1]!]
+        : short ? [year!, +short[2]!, +short[1]!] : [0, 0, 0];
+  const full = y > 0 && y < 100 ? 2000 + y : y;
+  if (full < 2000 || full > 2100) return null;
+  const date = `${full}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
   const midnight = new Date(`${date}T00:00:00Z`);
   if (Number.isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== date) return null;
-  const [hh, mm, ss] = time.map((v) => Number(v ?? 0)) as [number, number, number];
+  let parts = m.slice(2, 5);
+  if (clock.trim()) {
+    const extra = new RegExp(`^${CLOCK}(?:\\s*WIB)?$`, 'i').exec(clock.trim());
+    if (!extra) return null;
+    parts = extra.slice(1, 4);
+  }
+  if (parts[0] === undefined) return endOfDay(date);
+  const [hh, mm, ss] = parts.map((v) => Number(v ?? 0)) as [number, number, number];
   return hh > 23 || mm > 59 || ss > 59 ? null : fromWib(date, hh, mm, ss);
 }
 
-export function detectKind(header: string[]): FileKind | null {
-  const has = new Set(header.map((h) => h.toLowerCase()));
-  return (Object.keys(COLUMNS) as FileKind[]).find((k) => COLUMNS[k].every((c) => has.has(c))) ?? null;
-}
-
-/** Berkas diterima utuh atau ditolak utuh, dengan alasan per baris. */
-export function parseFile(text: string): Parsed {
-  const [header, ...body] = parseCells(text);
-  if (!header) throw new CsvError('Berkas kosong.');
-  const kind = detectKind(header.cells);
-  if (!kind) throw new CsvError('Kolom tidak dikenali. Pakai judul kolom seperti di berkas contoh.');
-  if (!body.length) throw new CsvError('Berkas hanya berisi judul kolom.');
-  if (body.length > MAX_ROWS) throw new CsvError(`Paling banyak ${MAX_ROWS} baris per berkas.`);
-
-  const at = Object.fromEntries(header.cells.map((h, i) => [h.toLowerCase(), i]));
-  const errors: RowError[] = [];
-  const read = <T,>(convert: (get: (c: string) => string, need: Need) => T): T[] => body.flatMap(({ line, cells }) => {
-    const problems: string[] = [];
-    const get = (c: string) => cells[at[c]!] ?? '';
-    const checked = <V,>(value: V | null, message: string, fallback: V): V => {
-      if (value !== null) return value;
-      problems.push(message);
-      return fallback;
-    };
-    const row = convert(get, {
-      text: (c) => checked(get(c) && get(c).length <= 120 ? get(c) : null, `${c} kosong atau terlalu panjang`, ''),
-      time: (c) => checked(parseWaktu(get(c)), `${c} "${get(c)}" bukan tanggal`, 0),
-      money: (c, min = 1) => {
-        const n = parseRupiah(get(c));
-        return checked(n !== null && n >= min ? n : null, `${c} "${get(c)}" bukan nominal`, 0);
-      },
-      that: (ok, message) => { if (!ok && !problems.length) problems.push(message); },
-    });
-    if (problems.length) { errors.push({ line, message: problems.join(', ') }); return []; }
-    return [row];
-  });
-
-  const parsed: Parsed = kind === 'penjualan'
-    ? { kind, rows: read((get, need) => ({
-      invoice: need.text('no_nota'), paidAt: need.time('waktu'), amount: need.money('nominal'), ref: get('ref_qris').slice(0, 40) || null,
-    })) }
-    : kind === 'pencairan'
-      ? { kind, rows: read((_, need) => {
-        const row = {
-          lineNo: need.text('id_baris'), ref: need.text('ref_qris'), paidAt: need.time('waktu_transaksi'),
-          gross: need.money('bruto'), fee: need.money('mdr', 0), net: need.money('neto', 0), batch: need.text('kode_batch'),
-        };
-        need.that(row.net === row.gross - row.fee, 'neto tidak sama dengan bruto dikurangi mdr');
-        return row;
-      }) }
-      : { kind, rows: read((_, need) => ({
-        bookedAt: need.time('tanggal'), description: need.text('keterangan'), amount: need.money('kredit'),
-      })) };
-
-  if (errors.length) throw new CsvError(`${errors.length} baris bermasalah, jadi tidak ada yang disimpan.`, errors.slice(0, 20));
-  return parsed;
-}
-
-interface Need {
-  text(column: string): string;
-  time(column: string): number;
-  money(column: string, min?: number): number;
-  that(ok: boolean, message: string): void;
-}
+/** Referensi QRIS yang sudah diubah Excel menjadi 7,31904E+11 tidak bisa dipulihkan. */
+export const isMangled = (text: string) => /^\d([.,]\d+)?E\+?\d+$/i.test(text);
 
 /** Sel yang diawali =, +, -, atau @ bisa dijalankan sebagai rumus oleh Excel. */
 export function toCsv(header: string[], rows: (string | number)[][]): string {
@@ -145,3 +136,12 @@ export function toCsv(header: string[], rows: (string | number)[][]): string {
   };
   return [header, ...rows].map((r) => r.map(cell).join(',')).join('\n') + '\n';
 }
+
+/** Excel di Windows kadang menyimpan CSV sebagai UTF-16 atau Windows-1252. */
+export function decode(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return new TextDecoder('windows-1252').decode(bytes); }
+}
+
+export const spanOf = (times: number[]): [string, string] | null =>
+  times.length ? [wibDate(times.reduce((a, b) => Math.min(a, b))), wibDate(times.reduce((a, b) => Math.max(a, b)))] : null;

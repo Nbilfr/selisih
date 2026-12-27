@@ -2,6 +2,7 @@ import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { db, type Tx } from './db.ts';
 import { getSpace, type Space } from './queries.ts';
+import { KEEP_DAYS } from './workspace.ts';
 
 const COOKIE = 'ruang';
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -13,13 +14,15 @@ export async function workspaceId(): Promise<string | null> {
 }
 
 export async function rememberWorkspace(id: string) {
-  (await cookies()).set(COOKIE, id, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: 3 * 86_400 });
+  (await cookies()).set(COOKIE, id, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: KEEP_DAYS * 86_400 });
 }
 
 export async function currentSpace(): Promise<Space | null> {
   const id = await workspaceId();
   return id ? (await db()).workspace(id, getSpace) : null;
 }
+
+export const forgetWorkspace = async () => { (await cookies()).delete(COOKIE); };
 
 /** Membaca data ruang kerja pengunjung. Yang belum punya, atau yang sudah kedaluwarsa, kembali ke halaman depan. */
 export async function read<T>(work: (tx: Tx, space: Space) => Promise<T>): Promise<T> {

@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { dayShort, rp } from '../../../domain/format.ts';
-import { wibDate, wibTime } from '../../../domain/time.ts';
+import { atTime, wibDate } from '../../../domain/time.ts';
 import { ACCOUNTS, type Account } from '../../../server/ledger.ts';
 import { balances, listJournals, PAGE, transitProof } from '../../../server/queries.ts';
 import { read } from '../../../server/session.ts';
@@ -35,11 +35,11 @@ export default async function Ledger({ searchParams }: { searchParams: Promise<{
       <div className="journals">
         {journals.map((j) => (
           <article key={j.id}>
-            <header><time>{dayShort(wibDate(j.at))}, {wibTime(j.at)}</time><h3>{j.memo}</h3></header>
+            <header><time>{dayShort(wibDate(j.at))}{atTime(j.at).replace(' pukul', ',')}</time><h3>{j.memo}</h3></header>
             <table className="ledger"><tbody>{j.entries.map((e) => <Entry key={e.account} account={e.account} amount={e.amount} />)}</tbody></table>
           </article>
         ))}
-        {!journals.length && <p>Tidak ada jurnal di halaman ini.</p>}
+        {!journals.length && <p>Jurnal dibuat otomatis setelah berkas penjualan diimpor.</p>}
       </div>
       <nav className="pager" aria-label="Halaman jurnal">
         {page > 1 && <Link href={`/jurnal?hal=${page - 1}`}>Lebih baru</Link>}

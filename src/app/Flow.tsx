@@ -1,8 +1,8 @@
 'use client';
 import { useState, type CSSProperties } from 'react';
 import { overcharge, type Category } from '../domain/mdr.ts';
-import { rp, rpShort } from '../domain/format.ts';
-import { wibDate, wibTime } from '../domain/time.ts';
+import { dayShort, rp, rpShort } from '../domain/format.ts';
+import { atTime, isWholeDay, wibDate, wibTime } from '../domain/time.ts';
 import type { DayBatch, DayCredit, DayDetail, DayLine, DaySale } from '../server/queries.ts';
 import { ActionForm } from './ActionForm.tsx';
 import { pairSaleAction, unpairCreditAction, unpairSaleAction } from './actions.ts';
@@ -22,6 +22,8 @@ function spread<T>(nodes: Placed<T>[]): Placed<T>[] {
     return { ...n, y };
   });
 }
+/** Bagian akhir nomor panjang yang membedakannya dari yang lain. */
+const tail = (text: string, max: number) => (text.length > max ? `…${text.slice(1 - max)}` : text);
 const mean = (values: number[]) => values.reduce((n, v) => n + v, 0) / values.length;
 
 function layout(day: DayDetail) {
@@ -47,25 +49,24 @@ function layout(day: DayDetail) {
 const curve = (from: number, to: number) => `M0 ${from}C50 ${from} 50 ${to} 100 ${to}`;
 const weight = (amount: number) => Math.min(5, 1 + Math.sqrt(amount) / 260);
 
-export function Flow({ day, category, date, still = false }: { day: DayDetail; category: Category; date: string; still?: boolean }) {
+export function Flow({ day, category, date }: { day: DayDetail; category: Category; date: string }) {
   const { rows, batches, credits, height } = layout(day);
   const [chosen, choose] = useState<string | null>(null);
   const row = rows.find((r) => r.key === chosen) ?? null;
   const yOfBatch = new Map(batches.map((b) => [b.item.id, b.y]));
 
   return (
-    <div className={still ? 'flow still' : 'flow'}>
-      <div className="flow-heads" aria-hidden={still}><span>Kasir</span><span>Penyedia QRIS</span><span>Bank</span></div>
+    <div className="flow">
+      <div className="flow-heads"><span>Kasir</span><span>Penyedia QRIS</span><span>Bank</span></div>
       <div className="flow-map" style={{ height }}>
         <ol className="flow-rows">
           {rows.map((r) => {
             const state = !r.line || !r.sale ? 'lost' : r.batch?.creditId ? 'landed' : 'waiting';
-            const label = r.sale ? r.sale.invoice.split('-').at(-1) : 'tanpa nota';
-            const body = <><time>{wibTime(r.at)}</time><span className="flow-name">{label}</span><b><mark>{rp(r.amount)}</mark></b></>;
+            const label = r.sale ? tail(r.sale.invoice, 14) : 'tanpa nota';
+            const body = <><time>{isWholeDay(r.at) ? '' : wibTime(r.at)}</time><span className="flow-name">{label}</span><b><mark>{rp(r.amount)}</mark></b></>;
             return (
               <li key={r.key} className={state}>
-                {still ? <div className="flow-row">{body}</div>
-                  : <button className="flow-row" aria-pressed={r.key === chosen} onClick={() => choose(r.key === chosen ? null : r.key)}>{body}</button>}
+                <button className="flow-row" aria-pressed={r.key === chosen} onClick={() => choose(r.key === chosen ? null : r.key)}>{body}</button>
               </li>
             );
           })}
@@ -82,7 +83,7 @@ export function Flow({ day, category, date, still = false }: { day: DayDetail; c
             const extra = lines.reduce((n, l) => n + overcharge(category, l.gross, l.fee, l.at), 0);
             return (
               <div key={item.id} className="node" style={{ '--y': `${y}px` } as CSSProperties}>
-                <span>Batch {item.code.split('-').at(-1)}</span><b>{rpShort(item.net)}</b>
+                <span title={item.code}>{tail(item.code, 12)}</span><b>{rpShort(item.net)}</b>
                 {extra > 0 && <em>MDR lebih {rp(extra)}</em>}
               </div>
             );
@@ -98,7 +99,7 @@ export function Flow({ day, category, date, still = false }: { day: DayDetail; c
             const linked = item.batchIds.length > 0;
             return (
               <div key={item.id} className={linked ? 'node bank' : 'node bank lost'} style={{ '--y': `${y}px` } as CSSProperties}>
-                <span>{wibDate(item.at) !== date && `${Number(wibDate(item.at).slice(8))}/${Number(wibDate(item.at).slice(5, 7))} `}{wibTime(item.at)}</span>
+                <span>{(wibDate(item.at) !== date || isWholeDay(item.at)) && `${Number(wibDate(item.at).slice(8))}/${Number(wibDate(item.at).slice(5, 7))} `}{!isWholeDay(item.at) && wibTime(item.at)}</span>
                 <b>{linked ? <mark>{rpShort(item.amount)}</mark> : rpShort(item.amount)}</b>
                 {!linked && <em>belum cocok</em>}
               </div>
@@ -106,9 +107,9 @@ export function Flow({ day, category, date, still = false }: { day: DayDetail; c
           })}
         </div>
       </div>
-      {!still && (row
+      {row
         ? <Trail key={row.key} row={row} day={day} category={category} onClose={() => choose(null)} />
-        : <p className="hint">Pilih satu nota untuk melihat perjalanan uangnya.</p>)}
+        : <p className="hint">Pilih satu nota untuk melihat perjalanan uangnya.</p>}
     </div>
   );
 }
@@ -126,7 +127,7 @@ function Trail({ row, day, category, onClose }: { row: Row; day: DayDetail; cate
       <ol>
         <li className={sale ? '' : 'lost'}>
           <h3>Kasir</h3>
-          {sale ? <p>{rp(sale.amount)} pukul {wibTime(sale.at)}{!sale.ref && ', referensi tidak ditulis'}</p> : <p>Tidak ada nota untuk pembayaran ini.</p>}
+          {sale ? <p>{rp(sale.amount)}{atTime(sale.at)}{!sale.ref && ', referensi tidak ditulis'}</p> : <p>Tidak ada nota untuk pembayaran ini.</p>}
         </li>
         <li className={line ? '' : 'lost'}>
           <h3>Penyedia QRIS</h3>
@@ -139,7 +140,7 @@ function Trail({ row, day, category, onClose }: { row: Row; day: DayDetail; cate
         </li>
         <li className={credit ? '' : 'lost'}>
           <h3>Bank</h3>
-          {credit ? <p>Masuk {wibTime(credit.at)} bersama {credit.batchIds.length > 1 ? `${credit.batchIds.length} batch` : 'satu batch'}, total {rp(credit.amount)}</p>
+          {credit ? <p>Masuk {dayShort(wibDate(credit.at))}{atTime(credit.at)} bersama {credit.batchIds.length > 1 ? `${credit.batchIds.length} batch` : 'satu batch'}, total {rp(credit.amount)}</p>
             : <p>{batch ? 'Batch ini belum terlihat di mutasi.' : 'Belum ada uang yang masuk.'}</p>}
         </li>
       </ol>
@@ -150,7 +151,7 @@ function Trail({ row, day, category, onClose }: { row: Row; day: DayDetail; cate
           <h3>Pasangkan dengan</h3>
           {orphans.map((o) => (
             <ActionForm key={o.id} action={pairSaleAction} fields={{ sale: sale.id, line: o.id }}>
-              <button>{rp(o.gross)} pukul {wibTime(o.at)}</button>
+              <button>{rp(o.gross)}{atTime(o.at)}, ref …{o.ref.slice(-6)}</button>
             </ActionForm>
           ))}
         </>}

@@ -1,4 +1,4 @@
-import { DAY } from './time.ts';
+import { DAY, fromWib, isWholeDay, wibDate } from './time.ts';
 
 export interface SaleItem { id: number; ref: string | null; amount: number; paidAt: number }
 export interface LineItem { id: number; ref: string; gross: number; paidAt: number }
@@ -14,6 +14,12 @@ export interface SaleResult {
 
 /** Jam di kasir dan di penyedia QRIS jarang persis sama. */
 const CLOCK_SKEW = 10 * 60_000;
+const MAX_CHOICES = 6;
+
+/** Kalau salah satunya hanya punya tanggal, yang bisa dibandingkan hanya harinya. */
+const vague = (sale: SaleItem, line: LineItem) => isWholeDay(sale.paidAt) || isWholeDay(line.paidAt);
+const isNear = (sale: SaleItem, line: LineItem) =>
+  vague(sale, line) ? wibDate(sale.paidAt) === wibDate(line.paidAt) : Math.abs(line.paidAt - sale.paidAt) <= CLOCK_SKEW;
 
 /**
  * Tahap 1: penjualan ke baris laporan pencairan.
@@ -43,7 +49,7 @@ export function matchSales(sales: SaleItem[], lines: LineItem[]): SaleResult {
   const wanted = new Map<number, number>();
   for (const sale of open) {
     const near = (byAmount.get(sale.amount) ?? [])
-      .filter((l) => Math.abs(l.paidAt - sale.paidAt) <= CLOCK_SKEW)
+      .filter((l) => isNear(sale, l))
       .sort((a, b) => Math.abs(a.paidAt - sale.paidAt) - Math.abs(b.paidAt - sale.paidAt));
     if (!near.length) continue;
     candidates.set(sale.id, near);
@@ -56,8 +62,8 @@ export function matchSales(sales: SaleItem[], lines: LineItem[]): SaleResult {
     if (!near) continue;
     const only = near.length === 1 && wanted.get(near[0]!.id) === 1;
     // Referensi yang tertulis tetapi berbeda berarti ada yang salah ketik. Jangan diputuskan sendiri.
-    if (only && !sale.ref) matches.push({ saleId: sale.id, lineId: near[0]!.id, method: 'nominal' });
-    else suggestions.push({ saleId: sale.id, lineIds: near.map((l) => l.id) });
+    if (only && !sale.ref && !vague(sale, near[0]!)) matches.push({ saleId: sale.id, lineId: near[0]!.id, method: 'nominal' });
+    else suggestions.push({ saleId: sale.id, lineIds: near.slice(0, MAX_CHOICES).map((l) => l.id) });
   }
   return { matches, suggestions };
 }
@@ -78,7 +84,9 @@ const NEAR = 0.03;
  */
 export function matchCredits(batches: BatchItem[], credits: CreditItem[]): CreditResult {
   const result: CreditResult = { matches: [], suggestions: [] };
-  let free = [...batches].sort((a, b) => a.closesAt - b.closesAt || a.id - b.id);
+  // Transaksi yang hanya bertanggal bisa saja cair di hari yang sama.
+  const starts = batches.map((b) => (isWholeDay(b.closesAt) ? { ...b, closesAt: fromWib(wibDate(b.closesAt)) } : b));
+  let free = starts.sort((a, b) => a.closesAt - b.closesAt || a.id - b.id);
   const eligible = (credit: CreditItem) =>
     free.filter((b) => b.closesAt <= credit.bookedAt && credit.bookedAt - b.closesAt <= PAYOUT_WINDOW);
   const claim = (creditId: number, run: BatchItem[]) => {
