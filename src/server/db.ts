@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { telemetry } from './watch.ts';
 
 export interface Tx { query<T = unknown>(sql: string, params?: unknown[]): Promise<T[]> }
 export interface Db {
@@ -13,7 +14,8 @@ export interface Db {
 const INT8 = 20;
 export const readSchema = () => readFile(join(process.cwd(), 'src/server/schema.sql'), 'utf8');
 
-function toDb(transaction: Db['admin'], close: Db['close']): Db {
+function toDb(run: Db['admin'], close: Db['close']): Db {
+  const transaction: Db['admin'] = (work) => run((tx) => work({ query: (sql, params) => telemetry().query(sql, () => tx.query(sql, params)) }));
   return {
     admin: transaction,
     workspace: (id, work) => transaction(async (tx) => {

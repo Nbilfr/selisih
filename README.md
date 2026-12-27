@@ -40,6 +40,10 @@ Buka http://localhost:4100. Untuk server PostgreSQL 16+, isi `DATABASE_URL` lalu
 
 **Impor.** Berkas diterima atau ditolak utuh, dengan alasan per baris. Mengimpor berkas yang sama dua kali tidak menggandakan data.
 
+## Pemantauan
+
+Situs publiknya mengirim satu jejak per permintaan ke [Telusur](https://telusur-ivory.vercel.app), yang bisa dilihat siapa saja. Isinya metode, pola rute, kode jawaban, lama kerja, dan nama kueri seperti `SELECT sale`. Isi berkas, kode ruang kerja, dan alamat IP tidak ikut ([telemetry.ts](src/server/telemetry.ts)). Salinan yang dipasang sendiri tidak mengirim apa pun.
+
 ## Tes
 
 ```sh
